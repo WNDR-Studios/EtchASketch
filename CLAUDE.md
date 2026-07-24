@@ -93,6 +93,7 @@ Full hardware specs live in `docs/hardware/` (mirrors the two reference docs alr
 - Arduino IDE board: **ESP32** core installed, board = "Wemos D1 Mini ESP32" (works fine even though it's not literally that board). If upload fails, drop upload speed to `115200`.
 - Driver: **CH340** USB-UART — install if not already present.
 - **Before programming:** make sure the Trinity's "Diode Bypass" jumper is *removed* (USB-C powering the matrix panel must be disabled while flashing, or you risk the PC's USB port).
+- **If upload fails with `Wrong boot mode detected (0x13)`:** tap RST once while the IDE shows "Connecting..." — the onboard auto-reset circuit doesn't reliably time the EN pulse against DTR on its own, but a manual RST press during that window reliably lands the chip in download mode. No BOOT button exists on this board; this is the workaround.
 - Required libraries (Library Manager):
   - `ESP32-HUB75-MatrixPanel-I2S-DMA` (search "ESP32 HUB75 MATRIX")
   - `Adafruit GFX`
