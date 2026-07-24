@@ -1,0 +1,25 @@
+# --- Arduino / ESP32 / Teensy build artifacts ---
+build/
+*.hex
+*.elf
+*.bin
+*.map
+.pio/
+.vscode/
+
+# Arduino IDE
+*.orig
+
+# --- TouchDesigner ---
+# TD auto-backups (e.g. HandwheelShow.1.toe, HandwheelShow.2.toe ...)
+touchdesigner/*.[0-9].toe
+touchdesigner/*.[0-9][0-9].toe
+touchdesigner/Backup/
+
+# --- OS cruft ---
+.DS_Store
+Thumbs.db
+
+# --- Editor ---
+.idea/
+*.swp
