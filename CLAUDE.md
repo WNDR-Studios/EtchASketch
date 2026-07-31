@@ -32,6 +32,8 @@ Full hardware specs live in `docs/hardware/` (mirrors the two reference docs alr
 │   ├── wheel/                          # ESP32-Trinity sketches (on-wheel)
 │   │   ├── StaticPanelDemo/
 │   │   │   └── StaticPanelDemo.ino
+│   │   ├── PanelChainDemo/              # bench test: full 7-panel chain, same animation as StaticPanelDemo
+│   │   │   └── PanelChainDemo.ino
 │   │   ├── GyroBringUp/
 │   │   │   └── GyroBringUp.ino
 │   │   ├── GyroReactiveAnimation/
@@ -98,7 +100,9 @@ Full hardware specs live in `docs/hardware/` (mirrors the two reference docs alr
   - `ESP32-HUB75-MatrixPanel-I2S-DMA` (search "ESP32 HUB75 MATRIX")
   - `Adafruit GFX`
   - `FastLED` (used by some animation examples)
-  - IMU: `Adafruit MPU6050` + `Adafruit Unified Sensor` (standardized choice — use this on every wheel sketch that touches the IMU, don't mix in I2Cdevlib)
+  - IMU: `Adafruit Unified Sensor` (Library Manager) + `Adafruit_MPU6050_Patched` (vendored in `firmware/libraries/`, **not** the Library Manager's Adafruit MPU6050 — see below). Use the patched copy on every wheel sketch that touches the IMU, don't mix in I2Cdevlib.
+- **GY-521 clone chip:** our GY-521 boards report WHO_AM_I `0x72` instead of the genuine MPU6050's `0x68` (a common clone chip on cheap breakouts — register-compatible, just a different ID byte). Upstream `Adafruit_MPU6050::begin()` hardcodes the `0x68` check with no override, so instead of patching an installed copy on every machine, this repo vendors a patched fork at `firmware/libraries/Adafruit_MPU6050_Patched/` (header/class names unchanged, files renamed to avoid colliding with an upstream Library Manager install). `#include <Adafruit_MPU6050_Patched.h>` instead of `<Adafruit_MPU6050.h>`. Build/upload with arduino-cli per §5 so this resolves — it's not optional for this project.
+- **No onboard HUB75 buffering — needs an external one for a full 7-panel chain.** Trinity V1.2 (the only shipped hardware revision) drives the HUB75 output directly off unbuffered 3.3V ESP32 GPIO; there's no level-shifter/buffer IC in the BOM. The board's own maintainer confirmed this gap in [GitHub issue #4](https://github.com/witnessmenow/ESP32-Trinity/issues/4) and planned (but never shipped) a V2 with two `74AHCT541` buffers; the project's own testing notes only cover up to 4 panels. Bench-tested here (`PanelChainDemo`, see §12): a straight 7-panel chain corrupts starting at panel 4, worsening further down the chain, and is unaffected by `latch_blanking`/`clock_phase`/`i2sspeed` tuning — consistent with a 3.3V noise-margin problem, not a timing one. Fix: add an external `74AHCT245`/`74HCT245` buffer (2 needed for all 14 signal lines) between the Trinity's HUB75 header and panel 1, powered from 5V off the same rail as the panels.
 
 ### 4b. Teensy 4.1 (hub boards)
 - Arduino IDE + **Teensyduino** add-on installed (separate board package from the ESP32 core — this is exactly why wheel and hub sketches can never accidentally collide during upload; they target completely different board definitions and ports).
@@ -118,13 +122,20 @@ Arduino enforces one hard rule that we lean on: **a sketch is a folder, and the 
 5. **Shared code goes in `firmware/libraries/`, never copy-pasted between sketches.** See below.
 
 ### Sharing code between sketches (protocol structs, pin maps, packet framing)
-Arduino only auto-discovers libraries inside the **Sketchbook location**'s `libraries/` folder. To make `#include <WheelBus.h>` work from *any* sketch in this repo:
+Arduino only auto-discovers libraries inside the **Sketchbook location**'s `libraries/` folder — and that location is a single global IDE preference shared by every Arduino project on the machine, not something we want to repoint at this repo (it'd affect unrelated projects and where Library Manager installs new libraries). Instead, **build and upload with arduino-cli**, passing `firmware/libraries` as an extra library search path with each build:
 
-- In Arduino IDE: **File → Preferences → Sketchbook location** → set to this repo's `firmware/` folder.
-- That makes `firmware/libraries/WheelBus/` resolve automatically from every sketch under `firmware/wheel/` and `firmware/hub/`.
+```
+arduino-cli compile --fqbn esp32:esp32:d1_mini32 --libraries firmware/libraries --upload --port COM6 firmware/wheel/GyroBringUp
+```
+
+(Swap the FQBN for `teensy` boards, and the sketch path for whichever one you're building. Use `arduino-cli board list` to find the port.)
+
+- `--libraries <path>` points at a *folder of libraries* (like `firmware/libraries/`, which holds `WheelBus/`, `Adafruit_MPU6050_Patched/`, etc.) — it's additive on top of your normal Sketchbook, so every Library-Manager-installed dependency still resolves normally. New folders added under `firmware/libraries/` later need no changes to this command.
+- You can still open/edit sketches in the Arduino IDE as normal (syntax highlighting, Serial Monitor, etc.) — just do Verify/Upload via the arduino-cli command above instead of the IDE's buttons, since the IDE has no equivalent of `--libraries` without changing the global Sketchbook setting. Expect the IDE's own inline squiggles to falsely flag `firmware/libraries/` includes as unresolved — that's just the editor's IntelliSense not knowing about the CLI flag; it doesn't affect the actual build.
+- A relative `#include "../../libraries/Foo/Foo.h"` does **not** work as an alternative — Arduino's build system compiles from an internal cache copy of the sketch and doesn't support climbing outside the sketch's own folder with `..`, even though it's valid C/C++ in general.
 - `WheelBus.h` should hold: the RS-485 packet struct/format, the `WHEEL_ID` range/type, and any shared constants (baud rate, header byte, etc.) — defined once, included on both the Trinity and Teensy side so the protocol can't drift out of sync between them.
 
-**Toolchain decision: Arduino IDE**, not PlatformIO. The Sketchbook-location approach above is the one to use.
+**Toolchain decision: Arduino IDE for editing, arduino-cli for build/upload**, not PlatformIO. `arduino-cli` (v1.5.1 confirmed installed and on PATH) shares the same Library-Manager-installed libraries as the IDE, so nothing needed reinstalling.
 
 ---
 
@@ -138,19 +149,21 @@ A=23   B=19   C=5   D=17   E=18
 LAT=4  OE=15  CLK=16
 ```
 
-### Trinity — free/breakout pins and proposed assignment
+### Trinity — free/breakout pins and assignment (bench-verified via the board's EasyEDA schematic)
 
-| Pin | Shared with | Proposed use |
+| Pin | Shared with | Use |
 |---|---|---|
 | 21 | SDA / add-on slot | IMU (GY-521/MPU6050) SDA |
 | 22 | SCL / add-on slot | IMU (GY-521/MPU6050) SCL |
-| 32 | Touch T9 | RS-485 RX (remapped HardwareSerial) |
-| 33 | Touch T8 | RS-485 TX (remapped HardwareSerial) |
-| 2 | Onboard LED | RS-485 DE/RE direction control (LED flicker on TX is cosmetic, harmless) |
-| 34 | input-only | free / spare sensor input |
+| 32 | GY-521 XDA (aux I2C master data, unused — no secondary I2C device on the bus) | RS-485 TX (remapped HardwareSerial) |
+| 33 | GY-521 XCL (aux I2C master clock, unused) | RS-485 DE/RE direction control |
+| 34 | GY-521 AD0 (I2C address select — input-only pin, can't drive output; address is actually set by the GY-521 module's own onboard pull, not this wire) | RS-485 RX (remapped HardwareSerial) |
+| 2 | GY-521 INT (data-ready/motion interrupt, unused — firmware polls via `getEvent()` rather than using interrupts) | free / spare (gives up interrupt-driven gyro reads if used elsewhere later) |
 | 35 | LDR (10k pulldown) | onboard LDR, if auto-brightness wanted later |
 
-The GY-521 physically plugs into the Trinity's dedicated add-on/IMU slot (confirmed via the official hardware page), which is why I2C lands on 21/22 by default. The RS-485 pins above are **not** the board's labeled "TX/RX" breakout — those most likely correspond to UART0, which is shared with the CH340 USB-programming interface, and would make USB debug logging and RS-485 fight over the same UART. Instead, the ESP32's UART peripheral is fully pin-remappable in software, so `WheelController` should instantiate a `HardwareSerial` on UART1 and remap it to GPIO 32/33 via `.begin(baud, config, rxPin, txPin)`. **This pin plan is a recommendation, not yet bench-verified — confirm no conflicts before wiring the MAX3485.**
+The GY-521 physically plugs into the Trinity's dedicated add-on/IMU slot, which wires up the *entire* GY-521 breakout (VCC/GND/SCL/SDA/XDA/XCL/AD0/INT), not just SDA/SCL as originally assumed — confirmed against the board's actual EasyEDA schematic. Since only SDA/SCL (21/22) are used for basic polled accel/gyro reads, XDA/XCL/AD0 were free to repurpose for RS-485; GPIO2 (INT) was left free rather than used for DE/RE, in case interrupt-driven gyro reads are wanted later. GPIO34's input-only restriction is why it's RX, not TX or DE/RE.
+
+The RS-485 pins above are **not** the board's labeled "TX/RX" breakout — those most likely correspond to UART0, which is shared with the CH340 USB-programming interface, and would make USB debug logging and RS-485 fight over the same UART. Instead, the ESP32's UART peripheral is fully pin-remappable in software, so `WheelController` instantiates a `HardwareSerial` on UART1 and remaps it via `.begin(baud, config, rxPin, txPin)`.
 
 ### Teensy 4.1 hub — per-wheel serial assignment
 
@@ -180,12 +193,15 @@ All 4 wheels run the **same** `WheelController` firmware — there is no per-whe
 
 ---
 
-## 8. Wheel ↔ Hub Protocol (RS-485) — placeholder, formalize in Phase 4
+## 8. Wheel ↔ Hub Protocol (RS-485) — formalized in `WheelBus.h`/`.cpp`
 
-To define once we get here (in `WheelBus.h`), at minimum:
-- Fixed baud rate (RS-485 twisted pair over slip ring — start conservative, e.g. 19200, and only raise it if bench testing is clean over the full slip-ring + cable run).
-- A simple framed packet: header byte, `WHEEL_ID`, rotation angle / angular velocity, status/heartbeat flag, checksum.
-- Poll vs push: decide whether the hub polls each wheel on a schedule or wheels push updates at a fixed rate — push-at-fixed-rate is usually simpler over half-duplex RS-485 with only 2 devices per bus.
+- Baud: `WHEEL_BUS_BAUD` = 19200 (conservative starting point over the slip ring — bench-verify over the full slip-ring + cable run before raising it).
+- **Push-only, not polled**: the wheel transmits `WheelPacket` at a fixed rate (100ms in `WheelController`); the hub only ever receives. Simpler than polling over a 2-device half-duplex bus.
+  - Wheel side: hold the transceiver's DE/RE pin enabled for transmit *permanently* (no direction switching needed) — see `WheelController.ino` (GPIO 2, held `HIGH`).
+  - Hub side: tie the transceiver's DE/RE **low in hardware** (permanently receive-enabled) rather than wiring it to a Teensy GPIO at all — the hub never transmits back to a wheel.
+- **`WheelPacket`** (packed struct, `WHEEL_PACKET_SIZE` bytes): `header` (`WHEEL_BUS_HEADER` = `0xAA`), `wheelId` (1-4), `angularVelocityDps` (signed float, deg/s), `status` (bit flags — `WHEEL_STATUS_HEARTBEAT` toggles every send so the hub can tell the stream is alive), `checksum` (XOR of all preceding bytes).
+- `wheelBusSend()` / `wheelBusReceive()` in `WheelBus.h` are shared, `Stream`-based helpers — work identically on the Trinity's remapped `HardwareSerial` and the Teensy's `Serial1`/`Serial2`, so encoding/decoding can't drift between the two sides.
+- Current bench-test stage (`WheelController` + `firmware/hub/RS485BenchTest`) sends a synthetic test waveform, not real gyro data yet — proving out the transceiver/protocol/slip-ring wiring before gyro integration lands.
 
 ---
 
@@ -207,6 +223,7 @@ Canonical mapping lives in `touchdesigner/notes/midi-mapping.md` once defined (e
 ## 11. Development Roadmap (Order of Operations)
 
 - [ ] **Phase 1 — `firmware/wheel/StaticPanelDemo`**: Trinity + a single HUB75 panel, static/simple animations, no IMU, no networking. Goal: validate the diffusive panel covers look right and the basic Trinity/library setup works.
+- [ ] **Phase 1b — `firmware/wheel/PanelChainDemo`**: same animation, but driving the full 7-panel chain for one wheel (`PANEL_CHAIN=7`). Goal: confirm daisy-chain wiring/data continuity panel-to-panel across the whole assembled wheel before moving on to IMU work.
 - [ ] **Phase 2 — `firmware/wheel/GyroBringUp`**: add the GY-521/MPU6050, confirm I2C bring-up and get clean rotation readings on the bench (still driving the same single test panel or none at all).
 - [ ] **Phase 3 — `firmware/wheel/GyroReactiveAnimation`**: animations that actually respond to gyro/rotation data on the panel(s).
 - [ ] **Phase 4 — `firmware/wheel/WheelController` + `firmware/hub/RS485BenchTest` → `HubController`**: wheel sends rotation/status data over RS-485 across the slip ring to the Teensy hub.
@@ -218,14 +235,13 @@ Each phase's sketch should be left in place and working after you move to the ne
 
 ## 12. Open Items / Needs Verification
 
-- [ ] Confirm the Trinity's labeled "TX/RX" breakout pins against the actual schematic (in `docs/hardware/` once pulled from the Trinity hardware repo) — needed to be sure the remapped-UART plan in §6 doesn't overlap anything.
 - [ ] Weigh a panel (for rotational inertia / motor or balance planning).
-- [ ] Define the RS-485 packet format (§8) once Phase 4 starts.
 - [ ] Define the MIDI mapping (§9) once Phase 5 starts.
 - [ ] Verify driver IC on the panel PCBs (affects `mxconfig` init settings — see color-swap note below).
 - [ ] If panel colors come out swapped (common on some panel batches — usually green/blue), swap `mxconfig.gpio.b1/b2` with `g1/g2` in the panel config rather than assuming a bad panel.
+- [ ] **Add an external HUB75 buffer before panel 1 on every wheel** (see §4a) — `PanelChainDemo` bench testing found a full 7-panel chain corrupts from panel 4 onward on the unbuffered Trinity. Ruled out: bad panels/cables (swapped, same result), power drain (panels/board separately fed), ground topology (single buck converter, home-run wiring, all grounds bonded), and firmware timing (`latch_blanking` maxed, `i2sspeed` lowered, `clock_phase` flipped — none changed the corruption). Same panels ran fine as a 9-panel chain on a separate ESP32-S3 "Matrix Portal S3"-style board, which likely has onboard 5V buffering the Trinity lacks. Once a buffer (`74AHCT245`/`74HCT245`) is added, retest with `PanelChainDemo` reverted to library defaults (`latch_blanking`=2, `clock_phase`=true, `i2sspeed`=HZ_8M, `driver`=SHIFTREG) before assuming any of that tuning is still needed.
 
-*(Resolved: toolchain is Arduino IDE, wheel identity uses a single `WHEEL_ID` define across shared firmware, IMU library is Adafruit MPU6050 — see §4a, §5, §7.)*
+*(Resolved: editing in Arduino IDE, building/uploading via arduino-cli; wheel identity uses a single `WHEEL_ID` define across shared firmware; IMU library is a vendored `Adafruit_MPU6050_Patched` fork (clone-chip WHO_AM_I fix); RS-485 packet format defined in `WheelBus.h`; Trinity's free/breakout pins confirmed against the actual EasyEDA schematic, including the full GY-521 add-on wiring (XDA/XCL/AD0/INT) — see §4a, §5, §6, §7, §8.)*
 
 ---
 
