@@ -24,7 +24,7 @@
 // one to show corruption in that testing, so it may still glitch here - drop to 3 if
 // you want a guaranteed-clean bench while waiting on the buffer. Bump back to 7 once
 // the external 74HCT245 buffer is wired in before panel 1.
-#define PANEL_CHAIN 3
+#define PANEL_CHAIN 4
 
 // Fixed Trinity panel pins (CLAUDE.md §6) - do not reuse these for anything else.
 HUB75_I2S_CFG::i2s_pins PANEL_PINS = {
@@ -64,6 +64,13 @@ void setup() {
   // TODO (CLAUDE.md §12): if colors come out swapped, try
   // mxconfig.driver = HUB75_I2S_CFG::FM6126A, and/or swap b1/b2 with g1/g2
   // in PANEL_PINS above rather than assuming a bad panel.
+
+  // Bench test with the external 74HCT245/AHCT245 buffer wired in (CLAUDE.md §4a/§12).
+  // Raising latch_blanking past the library default (2) did not converge on a fix -
+  // panel 1 still glitches at the buffer's output and the last panels lose sync
+  // entirely, which points at ringing/crosstalk from the buffer's fast edges on the
+  // unterminated ribbon chain, not a blanking-window problem. Left at default for now.
+  mxconfig.latch_blanking = 3;
 
   dma_display = new MatrixPanel_I2S_DMA(mxconfig);
   dma_display->begin();
