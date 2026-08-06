@@ -29,11 +29,16 @@ uint8_t clockPin   = 16;
 uint8_t latchPin   = 4;
 uint8_t oePin      = 15;
 
-// Bit depth 4 + double buffering (the AnalogDigital/S3 build's settings) overflows
-// available RAM here: the Trinity's chip is a plain ESP32-WROOM-32E, which has no
-// PSRAM (only WROVER modules do), unlike whatever the Matrix Portal S3 build ran on.
-// begin() returned PROTOMATTER_ERR_MALLOC (status 2) at bit depth 4 + double buffer -
-// dropped to bit depth 3 and disabled double buffering to fit in internal SRAM alone.
+// Double buffering doesn't fit on this chip at any bit depth we tried (4 and 3 both
+// returned PROTOMATTER_ERR_MALLOC, status 2) - the Trinity's chip is a plain
+// ESP32-WROOM-32E with no PSRAM (only WROVER modules do), unlike whatever the
+// Matrix Portal S3 build ran on. Single-buffered at bit depth 3 fits and runs, but
+// draws directly into the buffer being actively scanned, which tears/flickers.
+// This board is a stopgap for bench visuals until wheel hardware moves to a Matrix
+// Portal S3 (which has PSRAM and can run double-buffered) - not worth chasing a
+// from-scratch fix here. Frame-rate cap below (see FRAME_DELAY_MS) is the interim
+// mitigation: fewer redraws/sec means fewer visible tears/sec, at the cost of a
+// choppier scroll.
 Adafruit_Protomatter matrix(
   PANEL_RES_X * PANEL_CHAIN, // width of the full chain, single row
   3,                         // bit depth - reduced from 4 to fit without PSRAM
@@ -48,7 +53,10 @@ Adafruit_Protomatter matrix(
 const int LINE_WIDTH = 2;
 const int GAP_WIDTH = 6;
 const int PERIOD = LINE_WIDTH + GAP_WIDTH;
-const int FRAME_DELAY_MS = 40; // medium scroll speed
+// TEST: raised from 40ms - slower redraws mean fewer visible single-buffer tears/sec
+// (see the double-buffer note above). Tune down toward 40 if this reads too choppy,
+// or up further if flicker is still visible at 100.
+const int FRAME_DELAY_MS = 100;
 
 uint32_t scrollOffset = 0;
 

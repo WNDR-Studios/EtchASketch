@@ -9,8 +9,20 @@
 // soft-white "breathing" pulse and a quick rainbow line sweep, as an idle
 // "invitation" loop.
 //
+// Display library: Adafruit_Protomatter, not ESP32-HUB75-MatrixPanel-I2S-DMA -
+// same swap and same config (bit depth 3, single buffer, no PSRAM on this chip)
+// validated in PanelChainDemo_Protomatter (see CLAUDE.md §4a/§12). Protomatter
+// has no global setBrightness8()-style dimmer, so brightness here is baked
+// directly into each drawn color instead (see scaledWhite()/colorWheel()).
+// Single-buffered Protomatter draws into the buffer being actively scanned,
+// which can tear/flicker on large full-width redraws (see PanelChainDemo_
+// Protomatter's FRAME_DELAY_MS note) - this sketch draws much less per frame
+// (mostly text or a thin sweep line, not a full-width rainbow), so it may not
+// need the same mitigation, but if flicker shows up here too, FRAME_INTERVAL_MS
+// below is the same knob: raise it to cut redraws/sec at the cost of smoothness.
+//
 // Required libraries (Arduino Library Manager):
-//   - ESP32-HUB75-MatrixPanel-I2S-DMA (search "ESP32 HUB75 MATRIX")
+//   - Adafruit Protomatter
 //   - Adafruit GFX
 //   - Adafruit Unified Sensor
 //
@@ -19,9 +31,9 @@
 // GyroBringUp.ino first - it has the I2C scan/diagnostic tools.
 //
 // Build/upload with arduino-cli (CLAUDE.md §5):
-//   arduino-cli compile --fqbn esp32:esp32:d1_mini32 --libraries firmware/libraries --upload --port COM6 firmware/wheel/GyroReactiveAnimation
+//   arduino-cli compile -v --fqbn esp32:esp32:esp32 --libraries firmware/libraries --upload --port COM6 firmware/wheel/GyroReactiveAnimation
 
-#include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include <Adafruit_Protomatter.h>
 #include <Adafruit_MPU6050_Patched.h>
 #include <Adafruit_Sensor.h>
 #include <Wire.h>
@@ -38,12 +50,11 @@
 // once the external 74HCT245 buffer is wired in before panel 1.
 #define PANEL_CHAIN 4
 
-HUB75_I2S_CFG::i2s_pins PANEL_PINS = {
-  25, 26, 27,        // R1, G1, B1
-  14, 12, 13,        // R2, G2, B2
-  23, 19, 5, 17, 18, // A, B, C, D, E
-  4, 15, 16          // LAT, OE, CLK
-};
+uint8_t rgbPins[]  = {25, 26, 27, 14, 12, 13}; // R1, G1, B1, R2, G2, B2
+uint8_t addrPins[] = {23, 19, 5, 17};          // A, B, C, D (1/16 scan - no E needed)
+uint8_t clockPin   = 16;
+uint8_t latchPin   = 4;
+uint8_t oePin      = 15;
 
 // IMU I2C pins (CLAUDE.md §6) - GY-521 add-on slot.
 #define IMU_SDA_PIN 21
@@ -60,7 +71,7 @@ constexpr float ROTATION_EXIT_DPS = 4.0f;     // must drop below this to return 
 // Flip if "Right ->" / "<- Left" come out backwards once this is on the actual
 // wheel - the sign<->direction mapping depends on the IMU's final mounting
 // orientation and which axis ends up dominant, neither known ahead of time.
-constexpr bool INVERT_DIRECTION = false;
+constexpr bool INVERT_DIRECTION = true;
 
 // Directional marquee text (shown while rotating).
 constexpr uint8_t TEXT_SIZE = 2;          // Adafruit_GFX text size multiplier
@@ -85,7 +96,17 @@ constexpr float FRAME_DT_SEC = FRAME_INTERVAL_MS / 1000.0f;
 
 // ---------------------------------------------------------------------------
 
-MatrixPanel_I2S_DMA *dma_display = nullptr;
+// Bit depth 3, single buffer - double buffering doesn't fit on this chip's
+// PSRAM-less SRAM at any bit depth tried (see PanelChainDemo_Protomatter).
+Adafruit_Protomatter matrix(
+  PANEL_RES_X * PANEL_CHAIN, // width of the full chain, single row
+  3,                         // bit depth - same as PanelChainDemo_Protomatter
+  1, rgbPins,                // # of matrix chains, RGB pin array
+  4, addrPins,                // # of address pins (height inferred), address pin array
+  clockPin, latchPin, oePin,
+  false                      // double buffering disabled - not enough RAM without PSRAM
+);
+
 Adafruit_MPU6050 mpu;
 
 enum class DisplayMode { IdlePulse, IdleSweep, Rotating };
@@ -99,17 +120,30 @@ float textOffset = 0;
 float idleScrollOffsetF = 0;
 bool sweepDirectionRight = true;
 
-// Classic rainbow wheel: pos 0-255 -> a color around the hue circle.
-uint16_t colorWheel(uint8_t pos) {
+// Scales a 0-255 grayscale level by brightness - used for the idle pulse's
+// soft white, and for the marquee text (which is otherwise flat white too).
+// Protomatter has no global setBrightness8() dimmer, so brightness is baked
+// into the color itself instead.
+uint16_t scaledWhite(uint8_t brightness) {
+  return matrix.color565(brightness, brightness, brightness);
+}
+
+// Classic rainbow wheel: pos 0-255 -> a color around the hue circle, scaled
+// by brightness (see scaledWhite() note above).
+uint16_t colorWheel(uint8_t pos, uint8_t brightness) {
+  uint8_t r, g, b;
   if (pos < 85) {
-    return dma_display->color565(pos * 3, 255 - pos * 3, 0);
+    r = pos * 3; g = 255 - pos * 3; b = 0;
   } else if (pos < 170) {
     pos -= 85;
-    return dma_display->color565(255 - pos * 3, 0, pos * 3);
+    r = 255 - pos * 3; g = 0; b = pos * 3;
   } else {
     pos -= 170;
-    return dma_display->color565(0, pos * 3, 255 - pos * 3);
+    r = 0; g = pos * 3; b = 255 - pos * 3;
   }
+  return matrix.color565((uint16_t)r * brightness / 255,
+                          (uint16_t)g * brightness / 255,
+                          (uint16_t)b * brightness / 255);
 }
 
 // Whichever axis reads largest is presumed to be the wheel's spin axis - same
@@ -140,16 +174,17 @@ void renderRotatingText(float dps) {
   textOffset = fmodf(textOffset, (float)unitWidth);
   if (textOffset < 0) textOffset += unitWidth;
 
-  int16_t chainWidth = dma_display->width();
+  int16_t chainWidth = matrix.width();
   int16_t textY = (PANEL_RES_Y - (7 * TEXT_SIZE)) / 2;
 
-  dma_display->fillScreenRGB888(0, 0, 0);
-  dma_display->setTextSize(TEXT_SIZE);
-  dma_display->setTextColor(dma_display->color565(255, 255, 255));
+  matrix.fillScreen(0);
+  matrix.setTextSize(TEXT_SIZE);
+  matrix.setTextColor(scaledWhite(DISPLAY_BRIGHTNESS));
   for (int16_t x = -unitWidth; x < chainWidth + unitWidth; x += unitWidth) {
-    dma_display->setCursor(x + (int16_t)textOffset, textY);
-    dma_display->print(text);
+    matrix.setCursor(x + (int16_t)textOffset, textY);
+    matrix.print(text);
   }
+  matrix.show();
 }
 
 void renderIdlePulse(unsigned long now) {
@@ -157,13 +192,13 @@ void renderIdlePulse(unsigned long now) {
   float s = (sinf(phase * 2 * PI) + 1.0f) / 2.0f; // 0-1 breathing curve
   uint8_t brightness = IDLE_PULSE_MIN_BRIGHTNESS + (uint8_t)(s * (IDLE_PULSE_MAX_BRIGHTNESS - IDLE_PULSE_MIN_BRIGHTNESS));
 
-  dma_display->setBrightness8(brightness);
-  dma_display->fillScreenRGB888(255, 255, 255);
+  matrix.fillScreen(scaledWhite(brightness));
+  matrix.show();
 }
 
 void renderIdleSweep() {
   const int period = IDLE_SWEEP_LINE_WIDTH + IDLE_SWEEP_GAP_WIDTH;
-  int16_t chainWidth = dma_display->width();
+  int16_t chainWidth = matrix.width();
 
   idleScrollOffsetF += IDLE_SWEEP_PX_PER_SEC * FRAME_DT_SEC;
   idleScrollOffsetF = fmodf(idleScrollOffsetF, (float)(period * 256));
@@ -174,10 +209,11 @@ void renderIdleSweep() {
     uint16_t color = 0; // black gap
     if (pos % period < (uint32_t)IDLE_SWEEP_LINE_WIDTH) {
       uint32_t lineIndex = pos / period;
-      color = colorWheel((lineIndex * 47) % 256);
+      color = colorWheel((lineIndex * 47) % 256, DISPLAY_BRIGHTNESS);
     }
-    dma_display->drawFastVLine(x, 0, PANEL_RES_Y, color);
+    matrix.drawFastVLine(x, 0, PANEL_RES_Y, color);
   }
+  matrix.show();
 }
 
 void updateIdlePhase(unsigned long now) {
@@ -186,7 +222,6 @@ void updateIdlePhase(unsigned long now) {
     mode = DisplayMode::IdleSweep;
     modeStartMs = now;
     sweepDirectionRight = !sweepDirectionRight; // alternate sweep direction each cycle
-    dma_display->setBrightness8(DISPLAY_BRIGHTNESS);
   } else if (mode == DisplayMode::IdleSweep && elapsed >= IDLE_SWEEP_DURATION_MS) {
     mode = DisplayMode::IdlePulse;
     modeStartMs = now;
@@ -204,12 +239,15 @@ void setup() {
   mpu.setGyroRange(MPU6050_RANGE_500_DEG);
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 
-  HUB75_I2S_CFG mxconfig(PANEL_RES_X, PANEL_RES_Y, PANEL_CHAIN, PANEL_PINS);
-  dma_display = new MatrixPanel_I2S_DMA(mxconfig);
-  dma_display->begin();
-  dma_display->setBrightness8(DISPLAY_BRIGHTNESS);
-  dma_display->clearScreen();
-  dma_display->setTextWrap(false);
+  ProtomatterStatus status = matrix.begin();
+  Serial.print("Protomatter begin() status: ");
+  Serial.println((int)status);
+  if (status != PROTOMATTER_OK) {
+    while (1) delay(10); // Halt if the matrix failed to initialize
+  }
+  matrix.setTextWrap(false);
+  matrix.fillScreen(0);
+  matrix.show();
 
   modeStartMs = millis();
   lastFrameMs = millis();
@@ -233,7 +271,6 @@ void loop() {
   if (isRotating) {
     if (mode != DisplayMode::Rotating) {
       mode = DisplayMode::Rotating;
-      dma_display->setBrightness8(DISPLAY_BRIGHTNESS);
     }
     renderRotatingText(smoothedDps);
   } else {
